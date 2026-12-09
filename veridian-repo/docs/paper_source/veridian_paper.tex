@@ -1,0 +1,222 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+\usepackage[left=0.7in,right=0.7in,top=0.8in,bottom=0.9in,columnsep=0.25in]{geometry}
+\usepackage{times,graphicx,booktabs,amsmath,amssymb,url,xcolor,caption,array,tabularx,enumitem,microtype,titlesec}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% ---------- IEEE-like section style ----------
+\renewcommand{\thesection}{\Roman{section}}
+\renewcommand{\thesubsection}{\Alph{subsection}}
+\titleformat{\section}{\normalfont\small\scshape\centering}{\thesection.}{0.6em}{}
+\titleformat{\subsection}{\normalfont\small\itshape}{\thesubsection.}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.1ex plus .3ex}{0.8ex}
+\titlespacing*{\subsection}{0pt}{0.9ex plus .2ex}{0.5ex}
+\captionsetup{font=footnotesize,labelfont=bf,labelsep=period,justification=justified}
+\setlength{\parskip}{0pt}
+\setlist{nosep,leftmargin=1.4em}
+\sloppy
+
+% highlighted placeholder for values the team must confirm
+\newcommand{\todo}[1]{\colorbox{yellow!70}{\footnotesize\textbf{[#1]}}}
+
+\begin{document}
+
+\twocolumn[
+\begin{@twocolumnfalse}
+\begin{center}
+{\LARGE\bfseries Veridian: A Real-Time, Probe-Based Monitor That Reads\\[2pt] Internal Activations to Flag Likely Confabulation\\[2pt] While a Language Model Is Still Writing\par}
+\vspace{10pt}
+{\large Prince Agarwal, Aniket Hedde, Soham Khochare, Nived Mohan\par}
+\vspace{3pt}
+{\small Guided by Ms.\ Ashwini Biradar\par}
+\vspace{2pt}
+{\small\itshape Department of Computer Science and Engineering (AIML)\par
+PCET's Pimpri Chinchwad University, Pune, India\par}
+\end{center}
+\vspace{6pt}
+\begin{center}
+\begin{minipage}{0.92\textwidth}
+\small\textbf{\textit{Abstract}---}Language models often state wrong facts in a fluent, confident tone. Most mitigation methods inspect the finished text or sample several answers, so an error is dealt with only after it has been written. We present Veridian, a monitor that reads the hidden-layer activations of an open-weight language model at every generated token and estimates the risk that the answer is wrong while it is still being produced. Veridian trains linear probes on selected layers (16, 18 and 20) of Qwen2.5-1.5B-Instruct using short factual questions labeled by answer correctness, calibrates the probe scores with Platt scaling, smooths them into a live confidence trace, and applies a threshold-and-patience policy that can pause generation and trigger retrieval, regeneration or abstention. A Gradio interface shows the trace as a green-to-red overlay beneath the streaming text. The ensemble probe reaches an AUROC of 0.736, and Platt scaling lowers the expected calibration error (ECE) from 0.181 to 0.103. The end-to-end evaluation of the intervention pipeline (monitoring on versus off) is not yet complete, so we do not claim that Veridian improves answer correctness. We provide the notebooks, the trained probe and an importable module.
+
+\smallskip
+\textbf{\textit{Index Terms}---}hallucination detection, linear probing, interpretability, calibration, LLM reliability
+\end{minipage}
+\end{center}
+\vspace{8pt}
+\end{@twocolumnfalse}
+]
+
+% =====================================================================
+\section{Introduction}
+Large language models (LLMs) can produce statements that sound certain but are false. This failure, called hallucination or confabulation, is costly in question-answering assistants, support bots and search tools, where users tend to trust fluent answers.
+
+Common defences treat the model as a black box. Retrieval-augmented generation (RAG) \cite{lewis2020rag} supplies documents for every query, self-consistency \cite{wang2022selfconsistency} compares several sampled answers, and external fact-checkers examine the finished text. All three act after, or in addition to, generation: they add lookups or extra generations, and a wrong claim already exists by the time it is examined.
+
+A different line of work looks inside the model. Studies of hidden states report that internal activations carry information about whether a statement is true \cite{azaria2023internal,marks2023geometry}, and that models can estimate the correctness of their own answers \cite{kadavath2022know}. These studies are mostly carried out offline on fixed datasets. The question we address is practical: can such a signal be read \emph{during} generation, calibrated, and used to decide when to stop or check an answer?
+
+\textbf{Contributions.} (1)~A streaming monitor that scores every generated token from the hidden states of selected layers of an open-weight LLM. (2)~A calibration and smoothing stage (Platt scaling and an exponential moving average) that turns raw probe scores into a confidence trace. (3)~A threshold-and-patience policy that pauses generation and triggers retrieval, regeneration or abstention. (4)~A working interface and an importable module, together with an honest account of what has and has not been evaluated.
+
+% =====================================================================
+\section{Related Work}
+\textbf{Output-level mitigation.} RAG grounds the answer in retrieved text \cite{lewis2020rag}; self-consistency samples several reasoning paths and keeps the majority answer \cite{wang2022selfconsistency}. These methods need extra retrievals or generations for each question and do not tell us when the model itself is unsure.
+
+\textbf{Internal representations of truth.} Azaria and Mitchell \cite{azaria2023internal} show that a classifier on hidden-layer activations can separate true from false statements. Marks and Tegmark \cite{marks2023geometry} find that truth-related information has a clear structure in the representation space of LLMs. Both results motivate probing, but identifying a truth representation does not by itself guarantee that every hallucination is detected.
+
+\textbf{Self-assessed uncertainty and calibration.} Kadavath et al.\ \cite{kadavath2022know} find that language models can estimate whether their answers are likely to be correct, although self-reported confidence can be unreliable or poorly calibrated. Calibration is commonly assessed with ECE \cite{guo2017calibration}, and probabilistic outputs of a classifier can be corrected with Platt scaling \cite{platt1999probabilistic}.
+
+\textbf{Research gap.} The studies above address truthfulness, internal representations or uncertainty estimation. Veridian combines these ideas in one real-time pipeline that evaluates activations while an answer is being generated and can intervene (Table~\ref{tab:related}).
+
+\begin{table*}[!t]
+\centering
+\caption{Comparison of the closest studies and how Veridian differs.}
+\label{tab:related}
+\footnotesize
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.21\textwidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Study} & \textbf{Key finding} & \textbf{Limitation} & \textbf{Veridian contribution}\\
+\midrule
+Azaria \& Mitchell, 2023 \cite{azaria2023internal} & Internal model activations can help identify truthful and false statements. & Detection is not always reliable across different models and tasks. & Monitors hidden states during token generation to estimate hallucination risk early.\\
+Marks \& Tegmark, 2023 \cite{marks2023geometry} & Truth-related information can be represented in the internal geometry of LLMs. & Identifying truth representations does not guarantee detection of every hallucination. & Uses linear probes on selected layers to estimate answer reliability.\\
+Kadavath et al., 2022 \cite{kadavath2022know} & LLMs can estimate whether their answers are likely to be correct. & Self-reported confidence can be unreliable or poorly calibrated. & Combines activation-based risk detection with calibrated confidence and intervention.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+% =====================================================================
+\section{Method}
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_arch.pdf}
+\caption{Veridian architecture. At each generated token the hidden states of layers 16, 18 and 20 are read from the model's own forward pass, scored by linear probes, calibrated and smoothed into a trace, and checked by a policy that decides whether to continue or intervene.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Setting and notation}
+Let $M$ be a decoder-only LLM with $L=28$ layers and hidden size $d=1536$. Given a question $q$, $M$ generates an answer $y_1,\dots,y_T$ by greedy decoding. At step $t$ we denote by $h_t^{(\ell)}\in\mathbb{R}^{d}$ the last-position hidden state at layer $\ell$, i.e.\ the state from which token $y_t$ is produced, so a score computed from it is available \emph{before} the token is emitted. Each completed answer receives a label $z\in\{0,1\}$ ($1$ = correct).
+
+\subsection{Linear probes}
+For each selected layer $\ell\in\{16,18,20\}$ we train a logistic-regression probe on standardized activations,
+\begin{equation}
+s_t^{(\ell)} = \mathbf{w}_\ell^{\top}\,\phi\!\left(h_t^{(\ell)}\right)+b_\ell ,
+\end{equation}
+where $\phi$ is feature standardization. Every token of an answer inherits that answer's label. We use L2 regularization ($C=0.01$) and class-balanced weights, because wrong answers are more frequent than correct ones for a small model. The probe is deliberately linear, so that a successful probe indicates that the information is present in the representation, rather than being created by a powerful classifier.
+
+\subsection{Ensemble, calibration and smoothing}
+The per-layer scores are combined into one score $s_t=g\!\left(s_t^{(16)},s_t^{(18)},s_t^{(20)}\right)$ \todo{state the combination rule $g$, e.g.\ mean}. Platt scaling \cite{platt1999probabilistic} maps it to a calibrated probability that the answer is correct,
+\begin{equation}
+c_t=\sigma\!\left(a\,s_t+b\right),
+\end{equation}
+with $a,b$ fitted on a validation split that is disjoint from the probe's training data. To avoid reacting to single-token noise we smooth the trace with an exponential moving average,
+\begin{equation}
+e_t=\alpha\,c_t+(1-\alpha)\,e_{t-1},\qquad e_1=c_1,
+\end{equation}
+with $\alpha=0.5$.
+
+\subsection{Intervention policy}
+Generation is paused at the first step $t$ for which $e_t<\tau$ holds for $k$ consecutive tokens ($\tau$ is the threshold and $k$ the patience). Both are selected on the validation split to maximize the true-positive rate minus the false-positive rate for detecting wrong answers. On a pause, the system either \emph{abstains} (``I'm not sure about this one'') or \emph{retrieves}: it queries the Wikipedia search API, takes the summary of the first hit, and regenerates the answer with that text as context; if nothing is retrieved it abstains.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox{0.93\columnwidth}{\footnotesize
+\textbf{Algorithm 1} Streaming monitor\\[2pt]
+\textbf{Input:} question $q$, model $M$, probes, $a,b$, $\alpha,\tau,k$\\
+1.\ $e\leftarrow\varnothing$, $\text{low}\leftarrow0$\\
+2.\ \textbf{for} $t=1,2,\dots$ \textbf{do}\\
+3.\ \quad run $M$ one step (KV cache); read $h_t^{(16,18,20)}$\\
+4.\ \quad $s_t\leftarrow g(\cdot)$; $c_t\leftarrow\sigma(a s_t+b)$\\
+5.\ \quad $e\leftarrow c_t$ if $t=1$ else $\alpha c_t+(1-\alpha)e$\\
+6.\ \quad $\text{low}\leftarrow\text{low}+1$ if $e<\tau$ else $0$\\
+7.\ \quad \textbf{if} $\text{low}\ge k$: pause; abstain or retrieve\\
+8.\ \quad emit $y_t$ and show $e$ in the overlay\\
+9.\ \textbf{until} end-of-sequence}}
+\caption*{}
+\vspace{-8pt}
+\end{figure}
+
+\subsection{Implementation}
+The loop in Algorithm~1 is implemented with PyTorch and Hugging Face Transformers, generating manually one token at a time with a key-value cache so that hidden states can be read at every step. The probe adds one dot product per selected layer per token and needs no additional generation, in contrast to sampling-based methods. Probes are trained with scikit-learn, and a Gradio page renders each token with a background from red (low $e_t$) to green (high $e_t$) together with a live bar chart of the trace.
+
+% =====================================================================
+\section{Experimental Setup}
+\textbf{Model.} Qwen2.5-1.5B-Instruct \cite{qwen2024}, in half precision, with the system prompt ``Answer in one short factual sentence.'' Greedy decoding is used for training data and for the live system.
+
+\textbf{Data and labels.} Questions are sampled from TriviaQA (rc.nocontext) \cite{joshi2017triviaqa}: \todo{$N$ questions}. An answer is labeled correct if, after lowercasing and removing punctuation, it contains any gold answer alias. This rule is simple but imperfect (Section~\ref{sec:limits}).
+
+\textbf{Splits.} We split \emph{by question} (60\% train, 20\% validation, 20\% test). Splitting by token would place tokens of one answer on both sides and inflate scores. Probes are trained on the training split; Platt scaling, $\tau$ and $k$ use the validation split; the test split is held out.
+
+\textbf{Metrics.} Discrimination is measured with the area under the ROC curve (AUROC). Calibration is measured with ECE \cite{guo2017calibration}, the average gap between stated confidence and observed accuracy over confidence bins. Intervention is to be measured by the share of wrong answers stopped, the share of correct answers stopped by mistake, and the end-to-end change in answer correctness with monitoring on versus off.
+
+% =====================================================================
+\section{Results}
+\subsection{Probe discrimination and calibration}
+Table~\ref{tab:results} reports the results currently available. The ensemble probe attains an AUROC of 0.736 \todo{confirm: test split; token or sequence level}. An AUROC of 0.5 is chance and 1.0 is perfect, so the probe separates right from wrong answers better than chance but far from perfectly. Platt scaling reduces ECE from 0.181 to 0.103, a relative reduction of about 43\%; the calibrated confidence therefore matches the observed accuracy considerably better than the raw probe output.
+
+\begin{table}[!t]
+\centering
+\caption{Results reported so far. ``Pending'' means the experiment has not been completed and no claim is made.}
+\label{tab:results}
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lc@{}}
+\toprule
+\textbf{Measurement} & \textbf{Value}\\
+\midrule
+Ensemble probe AUROC (layers 16, 18, 20) & 0.736\\
+ECE, raw probe output & 0.181\\
+ECE, after Platt scaling & 0.103\\
+AUROC of max-softmax / entropy baselines & Pending\\
+Wrong answers stopped / correct answers stopped & Pending\\
+Answer correctness, monitoring ON vs.\ OFF & Pending\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.94\textwidth]{fig_ui.png}
+\caption{The Veridian interface. Top: a short factual question answered with high, steady confidence. Bottom: an answer that accepts a false premise (``the capital of Kochi''); the confidence bars are lower at the start and end of the sentence, yet the status line reads ``Confident throughout''. Each token is shaded from red (low confidence) to green (high).}
+\label{fig:ui}
+\end{figure*}
+
+\subsection{Qualitative behaviour}
+Figure~\ref{fig:ui} shows the interface on two inputs. For a well-known fact the trace stays high across the whole sentence. The second example is informative for a different reason: the model accepts a false premise and the trace varies along the sentence, but the policy does not fire. This illustrates that the monitor is not a guarantee, and it motivates measuring the missed-detection rate rather than relying on examples.
+
+\subsection{What the results do and do not show}
+The results show that a linear probe on mid-depth hidden states carries a usable, calibratable signal about answer correctness on short factual questions. They do \emph{not} yet show (i) that the probe outperforms the model's own softmax confidence or entropy, (ii) how early in an answer the warning becomes reliable, or (iii) that triggering retrieval or abstention improves final answers. These are the next experiments (Section~\ref{sec:future}).
+
+% =====================================================================
+\section{Discussion and Limitations}\label{sec:limits}
+\textbf{Label noise.} Alias matching marks some correct paraphrases as wrong and occasionally the reverse.
+
+\textbf{Difficulty versus fabrication.} A probe may partly learn that a question is hard, rather than that a particular token is invented. Splitting by question and comparing with softmax baselines reduce, but do not remove, this concern.
+
+\textbf{Scope.} The study uses one small model and one domain (short factual questions). A probe is tied to the model, layer and prompt format used for training, and to a compatible version of the classifier library that stores it.
+
+\textbf{No causal claim.} A readable signal does not show that the model ``knows'' it is wrong. We describe the probe as reading a signal associated with wrong answers.
+
+\textbf{Retrieval.} The retrieval step uses the first Wikipedia hit, which can be irrelevant; the system then falls back to abstaining.
+
+% =====================================================================
+\section{Conclusion and Future Work}\label{sec:future}
+Veridian turns activation probing into a streaming monitor: it reads hidden states during generation, calibrates the resulting risk score, and can pause generation to retrieve or abstain. On short factual questions the ensemble probe obtains an AUROC of 0.736 and Platt scaling lowers ECE from 0.181 to 0.103. Whether the full pipeline improves answer correctness remains to be shown.
+
+Planned work: (1)~complete the monitoring ON-versus-OFF evaluation and report the share of wrong answers stopped and correct answers stopped by mistake; (2)~compare against max-softmax, entropy and self-evaluation baselines, and plot AUROC as a function of the number of tokens seen to quantify lead time; (3)~run a layer-by-layer sweep to localize the signal; (4)~extend to larger models and to numeric, date and long-form claims, with per-claim scoring; (5)~replace alias matching with a stronger answer checker; and (6)~test causally, for example by steering activations along the probe direction.
+
+\section*{Acknowledgment}
+The authors thank their guide, Ms.\ Ashwini Biradar, Department of Computer Science and Engineering (AIML), PCET's Pimpri Chinchwad University, for guidance.
+
+% =====================================================================
+\begin{thebibliography}{99}\footnotesize
+\setlength{\itemsep}{1pt}
+\bibitem{azaria2023internal} A.~Azaria and T.~Mitchell, ``The internal state of an LLM knows when it's lying,'' arXiv:2304.13734, 2023.
+\bibitem{marks2023geometry} S.~Marks and M.~Tegmark, ``The geometry of truth: Emergent linear structure in large language model representations of true/false datasets,'' arXiv:2310.06824, 2023.
+\bibitem{kadavath2022know} S.~Kadavath \emph{et al.}, ``Language models (mostly) know what they know,'' arXiv:2207.05221, 2022.
+\bibitem{lewis2020rag} P.~Lewis \emph{et al.}, ``Retrieval-augmented generation for knowledge-intensive NLP tasks,'' in \emph{Proc.\ NeurIPS}, 2020.
+\bibitem{wang2022selfconsistency} X.~Wang \emph{et al.}, ``Self-consistency improves chain of thought reasoning in language models,'' arXiv:2203.11171, 2022.
+\bibitem{platt1999probabilistic} J.~Platt, ``Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods,'' in \emph{Advances in Large Margin Classifiers}, MIT Press, 1999.
+\bibitem{guo2017calibration} C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q.~Weinberger, ``On calibration of modern neural networks,'' in \emph{Proc.\ ICML}, 2017.
+\bibitem{joshi2017triviaqa} M.~Joshi, E.~Choi, D.~Weld, and L.~Zettlemoyer, ``TriviaQA: A large scale distantly supervised challenge dataset for reading comprehension,'' in \emph{Proc.\ ACL}, 2017.
+\bibitem{qwen2024} Qwen Team, ``Qwen2.5 technical report,'' arXiv:2412.15115, 2024.
+\end{thebibliography}
+
+\end{document}
